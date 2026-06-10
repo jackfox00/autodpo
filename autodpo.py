@@ -1,41 +1,3 @@
-"""
-autodpo plugin — Generate fresh DPO pairs by re-querying the model with
-existing prompts and keeping your original "chosen" rewrites.
-
-Workflow:
-  For each record in an input JSONL file with `prompt` and `chosen` fields,
-  the plugin clears conversation, sends the prompt to the current model
-  endpoint, captures the response as a new "rejected", and writes a fresh
-  pair to the output JSONL.
-
-This is useful when:
-  - Your model has been updated since you collected the original pairs, and
-    you want fresh rejections reflecting current failure modes
-  - You want to expand a small "chosen" corpus into a fresh DPO dataset
-    without re-doing the hand-rating work
-  - You want to verify which prompts the model has actually improved on
-    (identical chosen and new-rejected = the model now does the right thing)
-
-Usage in chat:
-  /autodpo                         -> show status and usage
-  /autodpo run <input> <output>    -> run generation
-  /autodpo run <input> <output> --limit 20  -> only process first 20 records
-  /autodpo run <input> <output> --resume    -> skip prompts already in output
-  /autodpo stop                    -> noop placeholder (Ctrl-C during run works too)
-
-Input format (one JSON object per line):
-  {"prompt": "...", "chosen": "...", ...other fields ignored...}
-
-Output format (one JSON object per line):
-  {"prompt": "...", "chosen": "<your original>", "rejected": "<model output>",
-   "history": [], "source": "autodpo", "model": "...", "ts": "..."}
-
-Quality filters reject pairs where:
-  - The model's response is identical to chosen (no preference signal)
-  - The model's response is empty or unparsable
-  - Either field is missing or empty in the input
-"""
-
 import os
 import json
 import time
@@ -112,24 +74,54 @@ class AutoDPOPlugin(Plugin):  # noqa: F821 — Plugin is injected by the loader
             return None
 
     def _load_input(self, path):
-        """Load and validate input JSONL."""
+        """Load and validate input. Accepts JSONL (one object per line) or a
+        single JSON array `[{...}, {...}, ...]`. Returns (records, error)."""
         if not os.path.exists(path):
             return None, f"Input file not found: {path}"
-        records = []
+
+        # Read the whole file once. These DPO datasets are usually under 20MB —
+        # that's small enough to slurp without worrying about memory.
         with open(path, "r", encoding="utf-8") as f:
-            for i, line in enumerate(f, 1):
+            raw = f.read()
+
+        if not raw.strip():
+            return None, "Input file is empty"
+
+        # Decide format by peeking at first non-whitespace character.
+        # '[' -> JSON array; '{' -> JSONL (or single-object).
+        first_char = raw.lstrip()[:1]
+
+        raw_records = []
+        if first_char == "[":
+            # Try to parse as one JSON array
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as e:
+                return None, f"JSON array parse error: {e}"
+            if not isinstance(parsed, list):
+                return None, f"Expected JSON array, got {type(parsed).__name__}"
+            raw_records = parsed
+        else:
+            # JSONL: parse line by line
+            for i, line in enumerate(raw.splitlines(), 1):
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    obj = json.loads(line)
+                    raw_records.append(json.loads(line))
                 except json.JSONDecodeError as e:
-                    return None, f"Parse error on line {i}: {e}"
-                prompt = obj.get("prompt", "").strip()
-                chosen = obj.get("chosen", "").strip()
-                if not prompt or not chosen:
-                    continue
-                records.append({"prompt": prompt, "chosen": chosen})
+                    return None, f"JSONL parse error on line {i}: {e}"
+
+        # Validate and normalize. Each record must have non-empty prompt+chosen.
+        records = []
+        for obj in raw_records:
+            if not isinstance(obj, dict):
+                continue
+            prompt = (obj.get("prompt") or "").strip()
+            chosen = (obj.get("chosen") or "").strip()
+            if not prompt or not chosen:
+                continue
+            records.append({"prompt": prompt, "chosen": chosen})
         return records, None
 
     def _load_existing_prompts(self, output_path):
