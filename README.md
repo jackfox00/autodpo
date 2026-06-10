@@ -1,4 +1,4 @@
-
+![banner](autodpo.png)
 
 Generate fresh DPO pairs by re-querying the model with
 existing prompts and keeping your original "chosen" rewrites.
