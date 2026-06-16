@@ -1,3 +1,8 @@
+"""
+autodpo plugin — Generate fresh DPO pairs by re-querying the model with
+existing prompts and keeping your original "chosen" rewrites.
+"""
+
 import os
 import json
 import time
@@ -74,54 +79,24 @@ class AutoDPOPlugin(Plugin):  # noqa: F821 — Plugin is injected by the loader
             return None
 
     def _load_input(self, path):
-        """Load and validate input. Accepts JSONL (one object per line) or a
-        single JSON array `[{...}, {...}, ...]`. Returns (records, error)."""
+        """Load and validate input JSONL."""
         if not os.path.exists(path):
             return None, f"Input file not found: {path}"
-
-        # Read the whole file once. These DPO datasets are usually under 20MB —
-        # that's small enough to slurp without worrying about memory.
+        records = []
         with open(path, "r", encoding="utf-8") as f:
-            raw = f.read()
-
-        if not raw.strip():
-            return None, "Input file is empty"
-
-        # Decide format by peeking at first non-whitespace character.
-        # '[' -> JSON array; '{' -> JSONL (or single-object).
-        first_char = raw.lstrip()[:1]
-
-        raw_records = []
-        if first_char == "[":
-            # Try to parse as one JSON array
-            try:
-                parsed = json.loads(raw)
-            except json.JSONDecodeError as e:
-                return None, f"JSON array parse error: {e}"
-            if not isinstance(parsed, list):
-                return None, f"Expected JSON array, got {type(parsed).__name__}"
-            raw_records = parsed
-        else:
-            # JSONL: parse line by line
-            for i, line in enumerate(raw.splitlines(), 1):
+            for i, line in enumerate(f, 1):
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    raw_records.append(json.loads(line))
+                    obj = json.loads(line)
                 except json.JSONDecodeError as e:
-                    return None, f"JSONL parse error on line {i}: {e}"
-
-        # Validate and normalize. Each record must have non-empty prompt+chosen.
-        records = []
-        for obj in raw_records:
-            if not isinstance(obj, dict):
-                continue
-            prompt = (obj.get("prompt") or "").strip()
-            chosen = (obj.get("chosen") or "").strip()
-            if not prompt or not chosen:
-                continue
-            records.append({"prompt": prompt, "chosen": chosen})
+                    return None, f"Parse error on line {i}: {e}"
+                prompt = obj.get("prompt", "").strip()
+                chosen = obj.get("chosen", "").strip()
+                if not prompt or not chosen:
+                    continue
+                records.append({"prompt": prompt, "chosen": chosen})
         return records, None
 
     def _load_existing_prompts(self, output_path):
@@ -190,15 +165,15 @@ class AutoDPOPlugin(Plugin):  # noqa: F821 — Plugin is injected by the loader
             ctx.print(f"  Delay  : {ns.delay}s between requests", color=Color.DIM)  # noqa: F821
         ctx.print("  Press Ctrl-C to stop.\n", color=Color.DIM)  # noqa: F821
 
-        # Get model name for provenance
+        # Get model name for provenance from the host's cached health state.
+        # The host resolves PHP-router health URLs correctly and keeps this
+        # value fresh on startup, /ping, /endpoint, and ctx.refresh_health().
         try:
-            health_url = ctx.server_url.rstrip("/") + "/api/health"
-            import urllib.request
-            with urllib.request.urlopen(health_url, timeout=5) as resp:
-                health = json.loads(resp.read().decode("utf-8"))
-            model_name = health.get("model", "unknown")
+            if hasattr(ctx, "refresh_health"):
+                ctx.refresh_health()
         except Exception:
-            model_name = "unknown"
+            pass
+        model_name = getattr(ctx, "model_name", "unknown") or "unknown"
 
         # Process
         accepted = 0
